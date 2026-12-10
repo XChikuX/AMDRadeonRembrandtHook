@@ -36,6 +36,23 @@ Keep a working EFI available for recovery. The machine must expose its own VBIOS
 
 The kext fills missing PSP and VRAM tables when it recognizes the ATOM layout. It reads UMA size from the GPU and memory width from VBIOS. If either cannot be read, add `rmb-vram-size-mb` and `rmb-memory-width` as 32-bit little-endian `Data` properties on the GPU in OpenCore DeviceProperties; for example, 512 MiB and 128 bits are `00020000` and `80000000`. The VRAM table is skipped if valid values are unavailable.
 
+## Discrete GPU power-off (hybrid laptops)
+
+When the dGPU is parked (no macOS graphics driver, e.g. hidden with `disable-gpu`), the kext can cut its power at
+runtime through the firmware's ACPI power resources (`_PR3`/`_PR0` on the dGPU's PCIe root port), the same mechanism
+Linux `amdgpu` calls BOCO. Nothing in it is vendor specific.
+
+```sh
+sysctl debug.dgpu_power          # -1 unavailable, 0 off, 1 on, 2 busy or mixed
+sudo sysctl debug.dgpu_power=0   # detach the dGPU branch from IOKit, then switch its power resources off
+sudo sysctl debug.dgpu_power=1   # switch them on and re-enumerate the branch
+```
+
+The boot argument `-rmbdgpuoff` switches the branch off automatically about 15 s after startup. A root port qualifies
+only if everything below it belongs to one GPU (its HDMI audio, internal switch and USB-C functions), and power
+resources shared with other devices are left on. Power-off is refused while a graphics driver is attached to the dGPU.
+Firmware dGPU-disable modes can take precedence: on the ASUS G14, `_ON` does nothing while Eco mode is active.
+
 ## How can I build it myself?
 
 ```sh

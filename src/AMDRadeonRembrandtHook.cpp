@@ -2,6 +2,7 @@
 #include "Diagnostics/KernelLog.hpp"
 #include "Kernel/KextLoadHooks.hpp"
 #include "Hardware/USB4/Usb4Power.hpp"
+#include "Hardware/DiscreteGpu/DiscreteGpuPower.hpp"
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_nvram.hpp>
@@ -157,7 +158,9 @@ void startRembrandtHook() {
     bool gpuReady = startGpuInterruptCleanup();
     bool usb4Ready = startUsb4PowerManagement();
     registerKextLoadHooks();
-    KernelLog::logInfo(KernelLog::Category::Core, "Core", "start", "Registration complete: GPU cleanup=%u USB4 power=%u", static_cast<unsigned int>(gpuReady), static_cast<unsigned int>(usb4Ready));
+    bool dgpuReady = startDiscreteGpuPower();
+    KernelLog::logInfo(KernelLog::Category::Core, "Core", "start", "Registration complete: GPU cleanup=%u USB4 power=%u dGPU power=%u",
+                       static_cast<unsigned int>(gpuReady), static_cast<unsigned int>(usb4Ready), static_cast<unsigned int>(dgpuReady));
 }
 
 }

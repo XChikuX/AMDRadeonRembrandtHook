@@ -240,7 +240,27 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
 - Power is cut at `GPP0`, so the whole subtree (`SWUS`, `SWDS`, VGA, HDAU) goes away, not just the VGA function.
   Detaching only VGA would leave the bridges and the HDMI-audio driver reading `FFFFFFFF`. That is an inference; test it.
 
-### 7d. Choosing a path for Stage 2 (dGPU parked, no graphics driver)
+### 7d. Implemented: generic `_PR3` D3cold (`src/Hardware/DiscreteGpu/DiscreteGpuPower.cpp`)
+The generic `_PR3` path is implemented in this kext. The ASUS eject path (section 7b) is not implemented yet.
+- **Discovery:** config-space walk below every PCIe Root Port (PCIe port type 4). A port qualifies only if every function
+  below it is the GPU or that vendor's HDMI audio, switch ports, or USB-C/UCSI. This works even when `disable-gpu` hides
+  the GPU from IOKit. The dGPU switch ports are bridges too, which is why the Root Port check is needed.
+- **ACPI:** `IOACPIPlatformDevice::evaluateObject` can't return `_PR3`. AppleACPIPlatform's `newObjectFromACPIObject`
+  translates types 0–4 only and drops the whole package on a reference (type 0x14). So the module resolves ACPICA
+  (`AcpiGetHandle/EvaluateObject/GetName/GetType/GetParent/WalkNamespace`) from AppleACPIPlatform through Lilu and
+  reads the references directly. A resource that any device outside the branch lists in `_PR0/_PR2/_PR3` (packages
+  only, so no foreign AML runs) is never switched off.
+- **Off:** refuse if a display function has a driver → `IOPCIEjectable` + `kernelRequestProbe(Eject|Done)` on each
+  top-level device below the port → wait until the nubs are gone and `waitQuiet` → D3hot on each function, deepest first →
+  `_PS3` on subtree nodes → `_OFF` the resources (subtree post-order, then root port), verify `_STA`.
+- **On:** `_ON` (`_PR0`, root first) → verify `_STA` (fails if the firmware refused, e.g. ASUS Eco) → wait ≤2 s for config
+  space → `kernelRequestProbe(NeedsScan|Done)` on the root port.
+- **Wake:** if the desired state is off and the firmware switched resources back on, they are switched off again.
+- **Interface:** `debug.dgpu_power`. `hw.*` isn't usable: the 26.7.3 kernel has no `_sysctl__hw_children` symbol,
+  only `_debug`/`_kern`. Boot argument `-rmbdgpuoff`.
+- **Status:** builds, and `kextlibs` resolves all new imports. **Not run on hardware yet.**
+
+### 7e. Choosing a path for Stage 2 (dGPU parked, no graphics driver)
 | | `_PR3` (`GPP0.M237._OFF/_ON`) | ASUS eject (`DEVS 0x00090020`) |
 |---|---|---|
 | Persistence | none (back on at reboot) | **persists in CMOS** (Eco); Windows/Armoury Crate will see Eco |

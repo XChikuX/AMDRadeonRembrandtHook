@@ -9,6 +9,7 @@
 #include "Kexts/AppleBacklight/AppleBacklightPanelHooks.hpp"
 #include "Kexts/IOPCIFamily/PciConfigHooks.hpp"
 #include "Kexts/IOUSBHostFamily/AppleUSBXHCI/XhciInterruptHooks.hpp"
+#include "Hardware/DiscreteGpu/DiscreteGpuPower.hpp"
 #include <Headers/kern_api.hpp>
 #include <mach/kmod.h>
 
@@ -20,6 +21,7 @@ const char *acceleratorPaths[] {"/System/Library/Extensions/AMDRadeonX6000.kext/
 const char *hwServicesPaths[] {"/System/Library/Extensions/AMDRadeonX6000HWServices.kext/Contents/MacOS/AMDRadeonX6000HWServices"};
 const char *backlightPaths[] {"/System/Library/Extensions/AppleBacklight.kext/Contents/MacOS/AppleBacklight"};
 const char *pciPaths[] {"/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily"};
+const char *acpiPaths[] {"/System/Library/Extensions/AppleACPIPlatform.kext/Contents/MacOS/AppleACPIPlatform"};
 
 KernelPatcher::KextInfo kexts[] {
     {"com.apple.kext.AMDRadeonX6000HWLibs", hwLibsPaths, arrsize(hwLibsPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
@@ -28,15 +30,28 @@ KernelPatcher::KextInfo kexts[] {
     {"com.apple.kext.AMDRadeonX6000HWServices", hwServicesPaths, arrsize(hwServicesPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
     {"com.apple.driver.AppleBacklight", backlightPaths, arrsize(backlightPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
     {"com.apple.iokit.IOPCIFamily", pciPaths, arrsize(pciPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+    {"com.apple.driver.AppleACPIPlatform", acpiPaths, arrsize(acpiPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 };
 
-constexpr size_t hwLibsIndex = 0, framebufferIndex = 1, acceleratorIndex = 2, backlightIndex = 4, pciIndex = 5;
+constexpr size_t hwLibsIndex = 0, framebufferIndex = 1, acceleratorIndex = 2, backlightIndex = 4, pciIndex = 5, acpiIndex = 6;
 KernelPatcher *kernelPatcher;
 kmod_info_t **loadedKmods;
 mach_vm_address_t originalKextStart;
 bool installed[arrsize(kexts)];
 bool agdcFound, xhciFound;
 bool pciInstallAttempted;
+bool acpiResolveAttempted;
+
+void resolveAcpiFunctions() {
+    if (acpiResolveAttempted || kexts[acpiIndex].loadIndex == KernelPatcher::KextInfo::Unloaded) return;
+    for (auto module = *loadedKmods; module; module = module->next) {
+        if (strncmp(module->name, kexts[acpiIndex].id, KMOD_MAX_NAME)) continue;
+        acpiResolveAttempted = true;
+        kernelPatcher->updateRunningInfo(kexts[acpiIndex].loadIndex, module->address, module->size);
+        installed[acpiIndex] = resolveDiscreteGpuAcpi(*kernelPatcher, kexts[acpiIndex].loadIndex);
+        break;
+    }
+}
 
 void installFramebufferHooks(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
     patchFramebufferCapabilities(address, size);
@@ -68,6 +83,7 @@ void scanLoadedKexts() {
             break;
         }
     }
+    resolveAcpiFunctions();
     for (auto module = *loadedKmods; module; module = module->next) {
         if (!agdcFound && !strncmp(module->name, "com.apple.AppleGraphicsDeviceControl", KMOD_MAX_NAME)) {
             agdcFound = true;
@@ -117,6 +133,10 @@ void installKextStartHook(void *, KernelPatcher &patcher) {
     patcher.loadKinfo(&kexts[pciIndex]);
     if (kexts[pciIndex].loadIndex == KernelPatcher::KextInfo::Unloaded)
         KernelLog::logError(KernelLog::Category::Hook, "KextLoad", "prepare PCI", "IOPCIFamily symbols unavailable: error=%d", static_cast<int>(patcher.getError()));
+    patcher.clearError();
+    patcher.loadKinfo(&kexts[acpiIndex]);
+    if (kexts[acpiIndex].loadIndex == KernelPatcher::KextInfo::Unloaded)
+        KernelLog::logError(KernelLog::Category::Hook, "KextLoad", "prepare ACPI", "AppleACPIPlatform symbols unavailable: error=%d", static_cast<int>(patcher.getError()));
     patcher.clearError();
     scanLoadedKexts();
     if (!arePciConfigHooksInstalled())
