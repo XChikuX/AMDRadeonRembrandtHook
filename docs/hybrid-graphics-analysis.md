@@ -7,7 +7,8 @@ Radeon RX 6700S (Navi 23) driven by NootRX 1.0.0, ASUS GPU mode = Ultimate.
 
 | Item | Observed |
 |---|---|
-| dGPU | `3:0:0` (`GPP0/SWUS/SWDS/VGA`), shown as `1002:73FF` rev `c2`, model "AMD Radeon RX 6700S". OpenCore DeviceProperties inject `device-id=FF730000`, `PP_PhmSoftPowerPlayTable`, `agdpmod=pikera`. |
+| dGPU | `3:0:0` (`GPP0/SWUS/SWDS/VGA`), shown as `1002:73FF` rev `c2` (its real ID is `1002:73EF`, per VFCT), model "AMD Radeon RX 6700S". OpenCore DeviceProperties inject `device-id=FF730000`, `PP_PhmSoftPowerPlayTable`, `agdpmod=pikera`. |
+| VFCT | BIOS 312 and 319 both carry two VBIOS images: dGPU `03:00.0 1002:73EF` and iGPU `07:00.0 1002:1681` (44,544 bytes each). |
 | dGPU HWLibs | HWServices nub says `LoadPlugIn = "Load6810"` → `AMDRadeonX6810HWLibs` is loaded. |
 | iGPU | **Absent.** `GP17` (bus 7) has functions 1–6 (HDMI audio `1002:1640`, PSP, XHCI0/1, ACP, HDA) but no function 0. |
 | Why | OpenCore config sets `disable-gpu = true` on `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)` (the 680M). (Read from `~/.Trash/EFI/OC/config.plist`; its boot-args match live NVRAM exactly, so it is very likely the live config. The live EFI was not mounted.) Whether the BIOS also hides the iGPU in Ultimate mode can't be told while `disable-gpu` is set. |
@@ -117,38 +118,69 @@ use it.
 
 ## 4. Bugs worth fixing regardless of hybrid
 
+Status after checking 25G342 (2026-12-10): none of these blocks a first boot with only the iGPU visible to macOS.
+
 1. `GpuMmio.cpp` / `VramAccess.cpp` device selection (above). Bind to `rembrandtDevice`.
+   Matters only once both GPUs are visible to macOS (Stage 3). With the dGPU hidden or off, the iGPU is the only AMD display device.
 2. `DisplayRecoveryHooks.cpp`: replace `agdcAddress + 0x6914` with
    `solveSymbol(..., "__ZN26AppleGraphicsDeviceControl18sWindowServerReadyE")`, which is exported in 25G342. Skip the write if it isn't found.
-3. `src/KmodInfo.c` declares version `"0.1.1"`; `Info.plist`/`Makefile` say `0.1.2`.
+   On 25G342 the offset matches `sWindowServerReady`, so this is robustness for future builds.
+3. `src/KmodInfo.c` declares version `"0.1.1"`; `Info.plist`/`Makefile` say `0.1.2`. Cosmetic.
 4. `KernelLog::startNvramLogging`: every persisted log line schedules an NVRAM write and a forced sync, up to once per
-   second, for the life of the system. That is SPI-flash wear. Rate-limit it or stop after boot settles.
-5. `KextLoadHooks.cpp` registers `AMDRadeonX6000HWServices` (index 3) but never installs anything for it.
-6. Build-specific constants (DisplayStream address, Metal shared-cache offset, XHCI 660M UUIDs) need revalidating on
-   25G342. All except the AGDC write fail closed.
+   second, for the life of the system. That is SPI-flash wear. Rate-limit it or stop after boot settles. Long-term use only.
+5. `KextLoadHooks.cpp` registers `AMDRadeonX6000HWServices` (index 3) but never installs anything for it. Cosmetic.
+6. Build-specific constants, checked against 25G342:
+   - all 95 symbols the hooks resolve exist (kernel, Framebuffer, accelerator, X6000HWLibs, AppleBacklight, IOPCIFamily);
+   - the Metal patch's target bytes sit at `dyld_shared_cache_x86_64h.03 + 0x1125cedc` as expected;
+   - the interrupt-ring (2 hits, prologues intact), pipe-count and pipe-capability patterns are present;
+   - `setupBootWatermarks` is 0x36a bytes; the code's 0x36e range still covers it;
+   - **DisplayStream fails closed**: the framebuffer's System-KC layout moved, and the offset no longer lands on the function.
+     It only affects external USB-C displays on the iGPU;
+   - **xHCI, 680M path:** the generic patterns find 5 of the 7 interrupter targets (they miss `data` and `tdsize`). This
+     build's AppleUSBXHCI (UUID `1ADBC3DE…`) is identical to 25G332 and matches the verified 660M site list in full;
+     that list is the fix if USB misbehaves on the 680M.
+7. `README` documented `rmb-vram-size-mb`/`rmb-memory-width` overrides that the code stopped reading in `6ac3bd8`. Fixed in the README.
 
 ## 5. Roadmap
 
-### Stage 0 — prep (Ultimate mode, nothing changes)
+### Stage 0 — prep (mostly done)
 - Back up the working EFI. Add a second OpenCore config or USB stick for experiments.
-- Dump ACPI in **Ultimate** and in **Standard** mode (OpenCore `Misc → Debug → SysReport`, or `acpidump` from Linux).
-  Check which VBIOS images `VFCT` carries in each mode and whether the dGPU has an `ATRM` method.
-- `./prepare.sh && ./build-macos.sh` (the kext has never been built on this machine).
+- Done: ACPI dumps for BIOS 312 and 319, VFCT included (section 1). The dGPU has no `ATRM` method; VFCT carries its image.
+- Done: the kext builds (`./prepare.sh && ./build-macos.sh`). Rebuild from the branch you test.
 
-### Stage 1 — iGPU only (ASUS **Eco** mode: dGPU powered off)
+### Stage 1 — first boot: iGPU in **Standard** mode, dGPU hidden
 This is the only configuration the current code can work in unmodified.
-- Remove `disable-gpu` from `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)`.
-- **Disable NootRX.** It panics with "Failed to find a compatible GPU" if it sees no `0x73xx` device. Worse, with this hook's
-  config-space spoof it could take the iGPU as its Navi 23. Also disable the dGPU's DeviceProperties entry.
-- Add `AMDRadeonRembrandtHook.kext` after Lilu, boot `-v`. The first boot consumes the one-time NVRAM test flag.
-- Verify: `ioreg -r -c AMDRadeonX6000_AMDRadeonHWServicesNavi -l | grep LoadPlugIn` shows **`Load6000`**. If it shows
-  `Load6810`, none of the HWLibs hooks applied. Also check the `IOPCI`, `VBIOS`, `Firmware`, `PSP TMR`, `SMU`, `DAL`
-  log lines in `/private/var/log/AMDRadeonRembrandtHook-kernel.log`.
+- Switch the MUX to Standard (hybrid). In Ultimate the internal panel is wired to the dGPU.
+- config.plist:
+  - remove `disable-gpu` from the iGPU path `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)`;
+  - add `disable-gpu` on the dGPU path `PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)`. Its injected
+    `device-id` 73FF would otherwise let Apple's X6000 driver attach to it without NootRX;
+  - **disable NootRX**: it panics ("Failed to find a compatible GPU") when no `0x73xx` device is visible, or it could take
+    the iGPU as its Navi 23, since this hook spoofs config space;
+  - disable RadeonSensor and SMCRadeonGPU as a precaution: RadeonSensor scans AMD GPUs itself and could start polling
+    the iGPU once it looks like a Navi 23 (unverified risk).
+- Add `AMDRadeonRembrandtHook.kext` after Lilu and boot `-v`. The one-time NVRAM test flag makes a failed first boot
+  recover by itself: the next boot skips the hooks.
+- Check:
+  - `ioreg -r -c AMDRadeonX6000_AMDRadeonHWServicesNavi -l | grep LoadPlugIn` shows **`Load6000`** (with `Load6810`,
+    none of the HWLibs hooks applied);
+  - the `IOPCI`, `VBIOS`, `Firmware`, `PSP TMR`, `SMU`, `DAL` lines in `/private/var/log/AMDRadeonRembrandtHook-kernel.log`;
+  - especially `Memory parameters unavailable`: the UMA-size register is the one VBIOS input that couldn't be checked
+    with the iGPU hidden, and no property overrides it.
 - Record the enumerated revision and `LoadPlugIn` the iGPU naturally gets. Stage 3 needs them.
+- Why Standard rather than Eco for the first boot:
+  - the VFCT entry was confirmed for the dGPU-present layout (iGPU at `07:00.0`, matching `GP17`'s bus);
+  - Eco may renumber buses, and it needs Windows or the ASUS tool to set.
+- Already verified for this boot:
+  - the 680M VBIOS passes every `Vbios.cpp` check (ROM, PCIR, ATOM, master table, checksum);
+  - it lacks PSP and VRAM_Info tables, which the kext adds;
+  - its memory width reads as 128 bits (LPDDR5, 2 × 64);
+  - section 4 item 6 lists the build-specific results.
 
-### Stage 2 — hybrid topology, dGPU parked (ASUS **Standard** mode)
-- iGPU drives the panel. dGPU present on PCI but `disable-gpu` on its path. NootRX still off.
-- Confirms the iGPU works when the dGPU exists (enumeration order, VFCT contents, ACPI `_PTS/_WAK` patches for DGPU).
+### Stage 2 — dGPU powered off at runtime
+- iGPU drives the panel; the dGPU is switched off with the ASUS eject route (section 7e) or `_PR3` (branch
+  `feat/dgpu-power`). NootRX stays off: with Eco set it panics at boot.
+- Fix the `_PTS`/`_WAK` renames (section 6) before testing sleep with the dGPU off.
 - Stock macOS won't power the parked dGPU down by itself, but the firmware provides two full power-cut paths a kext
   can drive (section 7). "Parked" still leaves the dGPU's HDMI-audio function (`3:0:1`, `AppleGFXHDAEGController`) and the
   two internal switch bridges (`SWUS`/`SWDS`) attached in macOS. Detach them before cutting power, because power is cut at
