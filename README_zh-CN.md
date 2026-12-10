@@ -24,7 +24,7 @@
 ## 如何使用？
 
 1. 让集显驱动内屏：在 BIOS 或笔记本的显卡设置中选择混合模式。带显示切换器（MUX）的笔记本不要使用仅独显模式（华硕称为 Ultimate）。如果混合模式不行，再试仅集显模式。
-2. 混合模式笔记本在最初测试时，不要让 macOS 接触独显：可以用 `disable-gpu` DeviceProperty 屏蔽它，并停用驱动它的 kext，例如 NootRX（找不到独显时会内核崩溃）。RadeonSensor、SMCRadeonGPU 这类显卡传感器 kext 会自行扫描 AMD 显卡，也请先停用。如果之前屏蔽过集显，记得删掉那条 `disable-gpu`。
+2. 混合模式笔记本在最初测试时，不要让 macOS 接触独显：停用驱动它的 kext，例如 NootRX（找不到独显时会内核崩溃），以及 RadeonSensor、SMCRadeonGPU 这类会自行扫描 AMD 显卡的传感器 kext。如果独显是 AMD 的，目前请使用仅集显模式：kext 的寄存器辅助代码会使用找到的第一个 AMD 显示设备，而可见的 AMD 独显通常排在前面。`disable-gpu` DeviceProperty 只有在有 Lilu 插件（例如 WhateverGreen）处理它时才能屏蔽独显。如果之前屏蔽过集显，记得删掉那条 `disable-gpu`。
 3. 把 `Lilu.kext` 和 `AMDRadeonRembrandtHook.kext` 放进 `EFI/OC/Kexts`，在 OpenCore 的 `Kernel -> Add` 中启用，Lilu 放在前面。
 4. 加上启动参数 `-v`，启动后在串口或内核日志中搜索 `AMDRadeonRembrandtHook`。kext 也会写入 `/private/var/log/AMDRadeonRembrandtHook-kernel.log`，启动参数 `-rmbnodisklog` 可以关闭。
 5. 第一次启动会自动写入一次性 NVRAM 测试标记，所以这次启动如果失败，下次启动会跳过补丁。想再测一次，就在重启前删除 NVRAM 中的 `7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookTest`。确认 kext 没问题后，可以在 macOS 中设置为一直启用：

@@ -118,10 +118,15 @@ use it.
 
 ## 4. Bugs worth fixing regardless of hybrid
 
-Status after checking 25G342 (2026-12-10): none of these blocks a first boot with only the iGPU visible to macOS.
+Status after checking 25G342: item 1 blocks a Standard-mode first boot; the others don't block a first boot.
 
 1. `GpuMmio.cpp` / `VramAccess.cpp` device selection (above). Bind to `rembrandtDevice`.
-   Matters only once both GPUs are visible to macOS (Stage 3). With the dGPU hidden or off, the iGPU is the only AMD display device.
+   **Blocks a Standard-mode first boot.** Both helpers take the first AMD display device IOKit returns, then stop.
+   In Standard mode the dGPU (bus 3) is published before the iGPU (bus 7), so any visible dGPU nub wins, even one with
+   no driver. Then:
+   - the register map fails (the dGPU's BAR5 is 1 MB, not 512 KB), so every SMU/PSP/golden-register access becomes a no-op;
+   - the VRAM helper maps the dGPU's 256 MiB BAR0 for the iGPU's GART.
+   Without a code change, only Eco (dGPU off, absent from PCI) avoids it.
 2. `DisplayRecoveryHooks.cpp`: replace `agdcAddress + 0x6914` with
    `solveSymbol(..., "__ZN26AppleGraphicsDeviceControl18sWindowServerReadyE")`, which is exported in 25G342. Skip the write if it isn't found.
    On 25G342 the offset matches `sWindowServerReady`, so this is robustness for future builds.
@@ -148,13 +153,24 @@ Status after checking 25G342 (2026-12-10): none of these blocks a first boot wit
 - Done: ACPI dumps for BIOS 312 and 319, VFCT included (section 1). The dGPU has no `ATRM` method; VFCT carries its image.
 - Done: the kext builds (`./prepare.sh && ./build-macos.sh`). Rebuild from the branch you test.
 
-### Stage 1 — first boot: iGPU in **Standard** mode, dGPU hidden
-This is the only configuration the current code can work in unmodified.
-- Switch the MUX to Standard (hybrid). In Ultimate the internal panel is wired to the dGPU.
-- config.plist:
+### Stage 1 — first boot: the iGPU as the only AMD GPU macOS sees
+The current code works only when the iGPU is the sole AMD display device macOS can see (section 4 item 1). Two ways:
+- **Eco, set from Windows (no code change).** In Armoury Crate choose Eco: the MUX goes to hybrid and the dGPU is off and
+  absent from PCI.
+  - The dumped VFCT places the iGPU at `07:00.0`, but it was taken with the dGPU present. A different bus in Eco shows up
+    as `No VBIOS for GPU` in the log.
+  - Setting Eco from macOS with AsusSMC 1.4.7 needs the dGPU unclaimed first (see Stage 2), so Windows is the simple way.
+- **Standard, after fixing section 4 item 1.** Then the dGPU may stay visible, provided no Apple driver claims it.
+  On the dGPU path `PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)`, remove the injected
+  `device-id` (73FF):
+  - its real ID 73EF is in none of Apple's AMD personalities (the X6000 framebuffer, accelerator and HWServices list
+    73FF, not 73EF), so no Apple GPU driver attaches;
+  - `AMDSupport` still attaches, because it matches every AMD display device by class.
+- In both cases, in config.plist:
   - remove `disable-gpu` from the iGPU path `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)`;
-  - add `disable-gpu` on the dGPU path `PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)`. Its injected
-    `device-id` 73FF would otherwise let Apple's X6000 driver attach to it without NootRX;
+  - don't rely on `disable-gpu` to hide the dGPU. Lilu applies it in `DeviceInfo::processSwitchOff()`, which only a
+    plugin calls, and in this kext set only NootRX does (that is what hides the iGPU today). It is also a one-time
+    terminate at boot, so a rescan brings the device back;
   - **disable NootRX**: it panics ("Failed to find a compatible GPU") when no `0x73xx` device is visible, or it could take
     the iGPU as its Navi 23, since this hook spoofs config space;
   - disable RadeonSensor and SMCRadeonGPU as a precaution: RadeonSensor scans AMD GPUs itself and could start polling
@@ -168,9 +184,6 @@ This is the only configuration the current code can work in unmodified.
   - especially `Memory parameters unavailable`: the UMA-size register is the one VBIOS input that couldn't be checked
     with the iGPU hidden, and no property overrides it.
 - Record the enumerated revision and `LoadPlugIn` the iGPU naturally gets. Stage 3 needs them.
-- Why Standard rather than Eco for the first boot:
-  - the VFCT entry was confirmed for the dGPU-present layout (iGPU at `07:00.0`, matching `GP17`'s bus);
-  - Eco may renumber buses, and it needs Windows or the ASUS tool to set.
 - Already verified for this boot:
   - the 680M VBIOS passes every `Vbios.cpp` check (ROM, PCIR, ATOM, master table, checksum);
   - it lacks PSP and VRAM_Info tables, which the kext adds;
@@ -264,8 +277,10 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
 
 ### 7c. What macOS offers (verified on 26.7.3)
 - ACPI notifications reach the ACPI node as `kIOACPIMessageDeviceNotification` (`IOACPITypes.h`; delivery path verified in 7e). A kext can register
-  interest on `IOACPIPlane:/_SB/PCI0@0/GPP0@10001/SWUS@0/SWDS@0/VGA@0` and evaluate `_EJ0` / `GPP0.M237._OFF` / `ATKD.WMNB` with
-  `IOACPIPlatformDevice::evaluateObject`.
+  interest on `IOACPIPlane:/_SB/PCI0@0/GPP0@10001/SWUS@0/SWDS@0/VGA@0` and evaluate `_EJ0` on that node, or `WMNB` on the
+  `ATKD` node, with `IOACPIPlatformDevice::evaluateObject`. That call takes only names of up to 4 characters (7e), and power
+  resources such as `M237` get no node in the ACPI plane, so `GPP0.M237._OFF` needs ACPICA's `AcpiEvaluateObject` itself,
+  as the `_PR3` module on `feat/dgpu-power` does.
 - `IOPCIDevice::kernelRequestProbe(kIOPCIProbeOptionEject = 0x00100000 | kIOPCIProbeOptionNeedsScan = 0x00200000)` and
   `IOPCIBridge::kernelRequestProbe` are in the SDK headers. IOPCIFamily knows `IOPCIEjectable` / `IOPCIHotPlug` /
   `PCIHotplugCapable`. GFX0 carries none of them today. Whether macOS cleanly tears the stack down and re-enumerates after
@@ -299,7 +314,15 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
 
 **`_EJ0` can run while `WMNB` is still waiting.**
 - `IOACPIPlatformDevice::evaluateObject` (IOACPIFamily) tail-calls `AppleACPIPlatformExpert::evaluateObject`, which
-  calls `AcpiEvaluateObject` without any Apple-level lock.
+  calls `AcpiEvaluateObject(node's handle, name, …)` without any Apple-level lock.
+- That wrapper refuses names longer than 4 characters: it calls `getLength()` on the name and returns `kIOReturnBadArgument`
+  (0xE00002C2) above 4. So `\_SB.GPCE` or `M237._OFF` can't go through it.
+  - Evaluate a 4-character name on the node that owns it. ACPICA looks a relative name up without searching upward, so the
+    object must be a direct child of that node. `GPCE` is `Name (GPCE, Zero)` in `Scope (_SB)`, so read it on
+    `IOACPIPlane:/_SB`; evaluate `_EJ0` on the VGA node.
+  - `validateObject` has no length check (it calls `AcpiGetHandle` directly), so a path can pass `validateObject` and still
+    fail `evaluateObject`.
+  - Apple's own `\_SB.LPS0` call skips the wrapper and calls `AcpiEvaluateObject` directly.
 - Apple's ACPICA releases the interpreter during AML `Sleep()`: `AcpiExSystemDoSleep` → `AcpiExExitInterpreter` → `IOSleep` → `AcpiExEnterInterpreter`.
   So while `WMNB → SUMA → WAT1` sleeps in 100 ms steps, another thread can evaluate `VGA._EJ0`.
 - The same function clamps every AML `Sleep()` to 2 s (`min(ms, 0x7D0)`, upstream ACPICA's `ACPI_MAX_SLEEP`), so the
@@ -373,6 +396,11 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
 **Persistence and boot.**
 - `UMAF` lives in battery-backed CMOS (I/O 0x72/0x73, byte 0x7F bits 2–3), so the firmware's Eco flag survives reboot.
 - `VGA._STA` returns 0 while `GPP0`'s Link Disable is set, and `M237._ON` does nothing while `UMAF` bit 0 is set.
+- macOS publishes no ACPI-plane node for a device whose `_STA` returns 0 at boot: `I2CA._STA` always returns 0 and `I2CA` is
+  absent from the plane, while `I2CB` (0x0F) is present. So after a boot in Eco there is no VGA node, and with it no notify
+  interest and no `_EJ0` through `evaluateObject` until the next reboot.
+  - An "off" after an "on" in such a boot needs `AcpiEvaluateObject` with the absolute path. Lilu can resolve it.
+    AppleACPIPlatform also exports it as a global symbol (`OSBundleCompatibleVersion` 6.1), but linking against it is untested.
 - **NootRX panics at boot if it finds no 0x73xx GPU** (its source). Before rebooting in Eco, disable NootRX or re-enable the dGPU.
 - If "off" must not survive a reboot, re-enable the dGPU in the kext's restart/shutdown handler, not at boot.
   NootRX looks for the GPU when Lilu starts, before any boot-time code could run `DEVS = 0`, and PCI enumeration has
