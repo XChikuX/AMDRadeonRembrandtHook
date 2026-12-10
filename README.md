@@ -23,18 +23,19 @@ These CPU models are recognized for GPU name display; the list is not a claim th
 
 ## How do I use it?
 
-1. In BIOS or your system's graphics settings, select hybrid graphics mode first. If it is unavailable or does not work, try iGPU-only mode.
-2. Add `Lilu.kext` and `AMDRadeonRembrandtHook.kext` to `EFI/OC/Kexts`, and enable them in OpenCore's `Kernel -> Add`, with Lilu first.
-3. Boot with verbose logging (`-v`) and check the serial or kernel log for `AMDRadeonRembrandtHook`.
-4. The first boot automatically consumes a one-time NVRAM test flag. To test again, delete `7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookTest` from NVRAM before rebooting. Once you have verified that the kext works, enable it persistently from macOS:
+1. Make the iGPU drive the internal panel: select hybrid graphics mode in the BIOS or the laptop's graphics settings. On laptops with a display MUX, leave the dGPU-only mode (ASUS calls it Ultimate). If hybrid mode does not work, try iGPU-only mode.
+2. On a hybrid laptop, keep macOS away from the discrete GPU for the first tests. Hide it, for example with a `disable-gpu` DeviceProperty, and disable any kext that drives it, such as NootRX, which panics when it cannot find its GPU. Disable GPU sensor kexts such as RadeonSensor and SMCRadeonGPU too: they scan AMD GPUs on their own. If you had hidden the iGPU, remove that `disable-gpu` entry.
+3. Add `Lilu.kext` and `AMDRadeonRembrandtHook.kext` to `EFI/OC/Kexts`, and enable them in OpenCore's `Kernel -> Add`, with Lilu first.
+4. Boot with verbose logging (`-v`) and check the serial or kernel log for `AMDRadeonRembrandtHook`. The kext also writes `/private/var/log/AMDRadeonRembrandtHook-kernel.log`; the boot argument `-rmbnodisklog` turns that off.
+5. The first boot automatically consumes a one-time NVRAM test flag, so if that boot fails, the next one starts without the hooks. To test again, delete `7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookTest` from NVRAM before rebooting. Once you have verified that the kext works, enable it persistently from macOS:
 
    ```sh
    sudo nvram '7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookEnabled=%01'
    ```
 
-Keep a working EFI available for recovery. The machine must expose its own VBIOS through the ACPI `VFCT` table.
+Keep a working EFI available for recovery. The machine must expose its own VBIOS through the ACPI `VFCT` table; otherwise the log reports `ACPI VFCT table unavailable` or `No VBIOS for GPU`.
 
-The kext fills missing PSP and VRAM tables when it recognizes the ATOM layout. It reads UMA size from the GPU and memory width from VBIOS. If either cannot be read, add `rmb-vram-size-mb` and `rmb-memory-width` as 32-bit little-endian `Data` properties on the GPU in OpenCore DeviceProperties; for example, 512 MiB and 128 bits are `00020000` and `80000000`. The VRAM table is skipped if valid values are unavailable.
+The kext adds missing PSP and VRAM tables to the VBIOS when it recognizes the ATOM layout. It takes the memory width from the VBIOS and the UMA size from a GPU register. If either cannot be read, it logs `Memory parameters unavailable` and does not publish the VBIOS; no property overrides them.
 
 ## How can I build it myself?
 

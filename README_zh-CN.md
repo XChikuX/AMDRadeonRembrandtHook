@@ -23,18 +23,19 @@
 
 ## 如何使用？
 
-1. 在 BIOS 或系统显卡设置中先选混合模式；如果不行，再试仅集显模式。
-2. 把 `Lilu.kext` 和 `AMDRadeonRembrandtHook.kext` 放进 `EFI/OC/Kexts`，在 OpenCore 的 `Kernel -> Add` 中启用，Lilu 放在前面。
-3. 加上启动参数 `-v`，启动后在串口或内核日志中搜索 `AMDRadeonRembrandtHook`。
-4. 第一次启动会自动写入一次性 NVRAM 测试标记。想再测一次，就在重启前删除 NVRAM 中的 `7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookTest`。确认 kext 没问题后，可以在 macOS 中设置为一直启用：
+1. 让集显驱动内屏：在 BIOS 或笔记本的显卡设置中选择混合模式。带显示切换器（MUX）的笔记本不要使用仅独显模式（华硕称为 Ultimate）。如果混合模式不行，再试仅集显模式。
+2. 混合模式笔记本在最初测试时，不要让 macOS 接触独显：可以用 `disable-gpu` DeviceProperty 屏蔽它，并停用驱动它的 kext，例如 NootRX（找不到独显时会内核崩溃）。RadeonSensor、SMCRadeonGPU 这类显卡传感器 kext 会自行扫描 AMD 显卡，也请先停用。如果之前屏蔽过集显，记得删掉那条 `disable-gpu`。
+3. 把 `Lilu.kext` 和 `AMDRadeonRembrandtHook.kext` 放进 `EFI/OC/Kexts`，在 OpenCore 的 `Kernel -> Add` 中启用，Lilu 放在前面。
+4. 加上启动参数 `-v`，启动后在串口或内核日志中搜索 `AMDRadeonRembrandtHook`。kext 也会写入 `/private/var/log/AMDRadeonRembrandtHook-kernel.log`，启动参数 `-rmbnodisklog` 可以关闭。
+5. 第一次启动会自动写入一次性 NVRAM 测试标记，所以这次启动如果失败，下次启动会跳过补丁。想再测一次，就在重启前删除 NVRAM 中的 `7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookTest`。确认 kext 没问题后，可以在 macOS 中设置为一直启用：
 
    ```sh
    sudo nvram '7C436110-AB2A-4BBB-A880-FE41995C9F82:AMDRadeonRembrandtHookEnabled=%01'
    ```
 
-记得留一份能正常启动的 EFI 备用。机器还需要通过 ACPI `VFCT` 表提供本机 VBIOS。
+记得留一份能正常启动的 EFI 备用。机器还需要通过 ACPI `VFCT` 表提供本机 VBIOS，否则日志会显示 `ACPI VFCT table unavailable` 或 `No VBIOS for GPU`。
 
-kext 会尝试读取集显的预留显存和 VBIOS 中的内存位宽，给支持的 ATOM 格式补上缺失的 PSP 和 VRAM 表。如果读不到，可以在 OpenCore 的显卡 DeviceProperties 中添加 `rmb-vram-size-mb` 和 `rmb-memory-width`，类型为 4 字节小端序 `Data`。例如 512 MiB 和 128 位分别填 `00020000` 和 `80000000`；参数不全时不会补 VRAM 表。
+kext 能识别 ATOM 格式时，会给 VBIOS 补上缺失的 PSP 和 VRAM 表。内存位宽取自 VBIOS，预留显存（UMA）大小从显卡寄存器读取。任一项读不到时，会记录 `Memory parameters unavailable` 并且不发布 VBIOS；没有可以手动覆盖的属性。
 
 ## 如何自行构建？
 
