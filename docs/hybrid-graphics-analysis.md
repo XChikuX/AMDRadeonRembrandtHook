@@ -230,7 +230,7 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
   `supergfxctl` unbinds and removes the PCI device before writing `dgpu_disable=1`, and rescans after writing `0`.
 
 ### 7c. What macOS offers (verified on 26.7.3)
-- ACPI notifications reach the ACPI node as `kIOACPIMessageDeviceNotification` (`IOACPITypes.h`). A kext can register
+- ACPI notifications reach the ACPI node as `kIOACPIMessageDeviceNotification` (`IOACPITypes.h`; delivery path verified in 7e). A kext can register
   interest on `IOACPIPlane:/_SB/PCI0@0/GPP0@10001/SWUS@0/SWDS@0/VGA@0` and evaluate `_EJ0` / `GPP0.M237._OFF` / `ATKD.WMNB` with
   `IOACPIPlatformDevice::evaluateObject`.
 - `IOPCIDevice::kernelRequestProbe(kIOPCIProbeOptionEject = 0x00100000 | kIOPCIProbeOptionNeedsScan = 0x00200000)` and
@@ -247,5 +247,106 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
 | Latency | link-down sequence only | ≤20 s eject wait + 7 s AML sleep (needs its own thread) |
 | OS duties | detach subtree, then `_OFF`; `_ON`, then rescan `GPP0` | detach subtree, evaluate `VGA._EJ0` within 20 s; after `DEVS 0` wait for Device Check, then rescan |
 | Same as | Linux BOCO / Windows runtime D3cold | Linux `dgpu_disable` / Armoury Crate Eco |
+
+### 7e. ASUS eject route on macOS: verified implementation facts
+Sources: disassembly of AppleACPIPlatform 6.1, IOACPIFamily, IOPCIFamily and the loaded AsusSMC on 26.7.3 (25G342);
+Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopcode.c`; BIOS 319 tables (sections 7a/7b).
+
+**Notify delivery works as needed.**
+- AppleACPIPlatform installs one handler: `AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, 3 = ACPI_ALL_NOTIFY, acpiNotifyHandler)`.
+  So *system* notifies (0x00–0x7F), including Eject Request 0x03 and Device Check 0x01, are delivered too, not only device notifies.
+- `acpiNotifyHandler` maps the handle to its `IOACPIPlatformDevice`, then `dispatchACPINotify(device, value)` calls
+  `device->messageClients(kIOACPIMessageDeviceNotification /*0xE0028010*/, &value, 4)`. Nothing filters on the value.
+  `registerInterest(gIOGeneralInterest, …)` on `IOACPIPlane:/_SB/PCI0@0/GPP0@10001/SWUS@0/SWDS@0/VGA@0` therefore
+  receives it, with `messageArgument` → a `UInt32` notify code and `argSize == 4`.
+- ACPICA queues notify dispatch with `AcpiOsExecute` → `thread_call_enter`, so the handler runs on a thread call,
+  not on the thread that is inside `WMNB`.
+- Debug aid: boot-arg `acpi=0x400` sets `gAppleACPIPlatformFlags` bit 0x400, which makes AppleACPIPlatform `kprintf`
+  "Device Notify 0x%x handle = %p (%s)" for every notify. `kprintf` needs a serial/debug console.
+
+**`_EJ0` can run while `WMNB` is still waiting.**
+- `IOACPIPlatformDevice::evaluateObject` (IOACPIFamily) tail-calls `AppleACPIPlatformExpert::evaluateObject`, which
+  calls `AcpiEvaluateObject` without any Apple-level lock.
+- Apple's ACPICA releases the interpreter during AML `Sleep()`: `AcpiExSystemDoSleep` → `AcpiExExitInterpreter` → `IOSleep` → `AcpiExEnterInterpreter`.
+  So while `WMNB → SUMA → WAT1` sleeps in 100 ms steps, another thread can evaluate `VGA._EJ0`.
+- `WMNB` is `Serialized`. Any other `WMNB` call blocks until the whole switch finishes: up to ~27 s off, ~47 s on.
+  That includes AsusSMC's keyboard-backlight/DSTS calls and a DSTS from your own notify handler.
+  **Never call `WMNB` on the notify path**: it would block until SUMA times out. Run `DEVS` on its own thread.
+
+**WMNB calling convention.**
+- `WMNB(Arg0 = 0, Arg1 = method ID, Arg2 = buffer)` begins with `CreateDWordField(Arg2, 0x00…0x10, IIA0…IIA4)`.
+  The buffer must be **≥ 20 bytes**, or ACPICA raises `AE_AML_BUFFER_LIMIT` ("exceeds size of target Buffer",
+  `dsopcode.c`) and the method aborts. Linux sends `struct bios_args` = 6 DWORDs (24 bytes).
+- Upstream AsusSMC sends 8 bytes (`struct wmi_args { arg0; arg1; }`), which fails on this firmware. The loaded AsusSMC 1.4.5
+  (UUID 475842DD…, with `asussmccharge`/`wmifix5`) sends 24 bytes (`OSData::withBytes(…, 0x18)`).
+- ATKD `_UID` is `"ATK"`, so the status method is DSTS `0x53545344`, the same one Linux picks. A return of `0xFFFFFFFE` means unsupported.
+- **DSTS 0x00090020:** `0x00010001` = dGPU disabled (Eco), `0x00010000` = enabled.
+- **DSTS 0x00090016 (MUX):** returns `0x00010000 | AEDS` after an SMI. Bit 0 = 1 means hybrid, 0 means dGPU/Ultimate. asus-wmi reads it
+  the same way: presence `0x10000`, status `0x1`, unknown `0x2`.
+- **DEVS 0x00090020 = 1:** returns 1 on success (after `Sleep(7000)`), 0 if nobody evaluated `_EJ0` within 20 s.
+- **DEVS 0x00090020 = 0:** returns 1 on success, 2 if the GPU didn't come back within 20 s.
+- **The firmware does not check the MUX** before 0x00090020 (asus-wmi checks it in the driver). In Ultimate the dGPU
+  drives the panel, so refuse unless DSTS 0x00090016 bit 0 == 1.
+- The handler also flips an EC mode byte `CFML` (refreshed by EC query `_QD9`) between 2 and 8 with EC command 0x11.
+  That's internal to the firmware.
+
+**Off sequence** (Linux acpiphp order, adapted):
+1. Refuse in Ultimate (MUX bit 0 == 0) and while a graphics driver is attached to the dGPU.
+2. Detach the IOKit subtree *before* calling DEVS (supergfxctl removes the PCI device first too):
+   - set `IOPCIEjectable` on the top device below `GPP0` (`SWUS`) and call
+     `kernelRequestProbe(kIOPCIProbeOptionEject | kIOPCIProbeOptionDone)`;
+   - IOPCIFamily marks it ejected, rescans `GPP0`, marks the subtree dead and `terminate()`s each nub asynchronously, so wait until they're gone;
+   - only `pci=` with `kIOPCIConfiguratorNoTerminate` suppresses that, and it isn't set by default.
+3. Register interest on the VGA ACPI node, then call DEVS 0x00090020 = 1 from a worker thread.
+4. On notify 0x03, evaluate `VGA._EJ0(1)` from a thread. `_EJ0` acts only while `GPCE == 1` (set by SUMA):
+   - `M241(0)`: link disable and power-down at `GPP0`;
+   - `GPP0.M237.M239 = 0` and `WOSR = 0`;
+   - sets bit 0 of SMN `0x13B31004` (AMD CPM `CpmWriteSmnRegister`).
+5. DEVS returns 1 about 7 s later. `UMAF` bit 0 is now set in CMOS.
+
+**On sequence.**
+1. DEVS 0x00090020 = 0 runs this chain, then `Sleep(7000)` → returns 1:
+   - `FGON`: GPIO sequence on pins 0x07/0x0C, waits for 0x9A;
+   - `SHGM(1)`: clears the SMN bit, `UMAF &= 2`, `GPCE = 2`, `Notify(VGA, 1)`;
+   - `WAT2`: clears `GPP0`'s Link Disable and polls bus 1 for ≤20 s;
+   - `RBRS`: ≤20 s more.
+2. Rescan from the root port with `gpp0Nub->kernelRequestProbe(kIOPCIProbeOptionNeedsScan | kIOPCIProbeOptionDone)`.
+   `NeedsScan` only clears the bridge's "scanned" state, so it works on a non-hotplug bridge. Log the Device Check (0x01);
+   rescanning after DEVS returns avoids racing `RBRS`.
+
+**Re-insert risks.**
+- **BAR size.** `RBRS` programs the dGPU's Resizable BAR (ext-cap 0x15) to the largest size the card advertises.
+  - This boot had BAR0 = 256 MiB, and `GPP0`'s prefetchable window is exactly 258.0 MiB (BAR0 + 2 MiB BAR2), with no headroom.
+  - With the OpenCore "IOPCIIsHotplugPort" patch, IOPCIFamily doesn't treat `GPP0` as hotplug, even though its slot reports
+    Hot-Plug Capable (`IOPCIExpressSlotCapabilities` 0x425C0). So it reserves no padding, and the rescan may fail to place BAR0.
+  - Mitigation to test: save ReBAR Control (extended config 0x208/0x210 on bus 3, device 0) before the eject, and write it back
+    through the root port's `extendedConfigWrite32` after DEVS returns, before rescanning.
+  - For a parked dGPU this only leaves a BAR unassigned.
+- **Stale power-resource state.**
+  - `_EJ0` clears `M239` without `_OFF`'s EC command `WEBC(8)`, and `SHGM` never sets `M239` back.
+  - After re-insert, `GPP0.M237._STA` reads 0 while the GPU is powered.
+  - `M237._ON` would rerun `M241(1)` and send `WEBC(7)`. An ACPI-compliant OSPM turns `_PR0` resources on before using a device;
+    whether that's benign here needs a test.
+  - The generic `_PR3` module on branch `feat/dgpu-power` (`debug.dgpu_power`) would report 0 after an ASUS re-insert,
+    so don't drive both mechanisms at once.
+
+**Persistence and boot.**
+- `UMAF` lives in battery-backed CMOS (I/O 0x72/0x73, byte 0x7F bits 2–3), so the firmware's Eco flag survives reboot.
+- `VGA._STA` returns 0 while `GPP0`'s Link Disable is set, and `M237._ON` does nothing while `UMAF` bit 0 is set.
+- **NootRX panics at boot if it finds no 0x73xx GPU** (its source). Before rebooting in Eco, disable NootRX or re-enable the dGPU.
+
+**Sleep and wake.**
+- AppleACPIPlatform has its own reference-counted ACPI power-resource engine: `AppleACPIPowerResource`, plus
+  `IOACPIPlatformExpert::setDevicePowerState` with states D0–D3cold. It maps PCI D3 through `_S0W`;
+  `GPP0`/`SWUS`/`SWDS` have `_S0W = 4`, i.e. D3cold.
+- It calls `setPCIBridgePowerState` around S3.
+- IOPCIFamily (open source) only evaluates `_PS0`/`_PS3`/`RPS3`. Neither component evaluates `_EJ0`.
+- While Eco is set, `M237._ON` is a no-op, so a wake can't re-power the dGPU through `M237`.
+- Untested: what S3 resume does to the powered-off dGPU.
+
+**Still needs hardware:**
+- clean teardown of `AppleGFXHDAEGController` and the two `IOPCI2PCIBridge`s on eject;
+- the rescan after `RBRS`;
+- S3 with the dGPU off.
 - NootRX source headers carry a license term forbidding use with AI. Nothing from NootRX's code is reused here; only its
   observable behaviour is described.
