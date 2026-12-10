@@ -1,0 +1,251 @@
+# iGPU + dGPU on the Zephyrus G14 (2022): analysis of AMDRadeonRembrandtHook
+
+Snapshot: 2026-12-10, repo at `84ebd04`, macOS 26.7.3 (25G342), Ryzen 9 6900HS (Radeon 680M, `1002:1681`),
+Radeon RX 6700S (Navi 23) driven by NootRX 1.0.0, ASUS GPU mode = Ultimate.
+
+## 1. What the machine looks like today (measured)
+
+| Item | Observed |
+|---|---|
+| dGPU | `3:0:0` (`GPP0/SWUS/SWDS/VGA`), shown as `1002:73FF` rev `c2`, model "AMD Radeon RX 6700S". OpenCore DeviceProperties inject `device-id=FF730000`, `PP_PhmSoftPowerPlayTable`, `agdpmod=pikera`. |
+| dGPU HWLibs | HWServices nub says `LoadPlugIn = "Load6810"` → `AMDRadeonX6810HWLibs` is loaded. |
+| iGPU | **Absent.** `GP17` (bus 7) has functions 1–6 (HDMI audio `1002:1640`, PSP, XHCI0/1, ACP, HDA) but no function 0. |
+| Why | OpenCore config sets `disable-gpu = true` on `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)` (the 680M). (Read from `~/.Trash/EFI/OC/config.plist`; its boot-args match live NVRAM exactly, so it is very likely the live config. The live EFI was not mounted.) Whether the BIOS also hides the iGPU in Ultimate mode can't be told while `disable-gpu` is set. |
+| This kext | **Not installed / not loaded.** No `build/` or `upstream/` in the repo either. |
+| Lilu plugins touching AMD | NootRX, RadeonSensor, SMCRadeonGPU. No WhateverGreen. |
+| SMBIOS | MacPro7,1 (fine for multiple GPUs; no gmux expected). |
+
+## 2. How Apple's X6000 stack picks a HWLibs plugin (measured on 25G342)
+
+`AMDRadeonX6000HWServices.kext/Contents/PlugIns/` contains seven libraries: X6000, X6100, X6200, X6300, X6700,
+X6800, X6810. Each plugin matches `IOPropertyMatch { LoadPlugIn = "LoadNNNN" }` on the HWServices nub.
+`AMDRadeonX6000_AMDRadeonHWServicesNavi::getMatchProperty()` returns a default of `"Load6000"` (`"Load6000Sim"` with
+`-amd_simnow`). It then walks a 9-entry `ProjectNameTable` of `{ "ATY,<codename>", "LoadNNNN" }`:
+Henbury→6810, Belknap→6800, Carswell/Sunbeam→6300, Ikaheka→6200, Keelback/Python→6700, Adder/Boa→6100.
+
+The hooked symbols exist in more than one plugin:
+
+| Symbol the hook patches | X6000 | X6100–X6700 | X6800 | X6810 |
+|---|---|---|---|---|
+| `_gc_10_3_4_*_ucode` (Navi 23 CP/RLC firmware descriptors) | ✔ | – | – | ✔ |
+| `_dmcub_dcn31_get_fw_constrant`, `_psp_asic_type_init` | ✔ | – | ✔ | ✔ |
+| `_smu_sw_init`, `_psp_tmr_init`, `_PEM_ExcuteEventChain`, `_ttlSetDeviceCapabilityEntry`, `_vm_10_1_get_uma_physical_fb_offset`, `_gc_10_3_initialize_registers` | ✔ | ✔ | ✔ | ✔ |
+
+The hook only registers `com.apple.kext.AMDRadeonX6000HWLibs`, so every HWLibs patch takes effect only if the
+Rembrandt device ends up on `Load6000`.
+
+**NootRX overrides this selector without checking the device** (from its public source, `HWLibs.cpp`):
+`wrapGetMatchProperty()` returns `"Load6800"` if its single global dGPU is Navi 21 and `"Load6810"` otherwise. It never looks
+at `this`. With NootRX loaded, **the iGPU would also get `Load6810`**, so it would never reach the patched X6000HWLibs.
+If the patches were moved to X6810HWLibs instead, they would hit the dGPU.
+
+## 3. Every hook, classified for a two-GPU system
+
+Legend: **S** = scoped to the Rembrandt device already · **G-ok** = global but harmless/neutral to the dGPU ·
+**G-bad** = global and would break or degrade the dGPU · **N** = collides with a NootRX hook.
+
+### Kernel / IOKit
+
+| Hook | File | Class | Notes |
+|---|---|---|---|
+| `IOPCIDevice::extendedConfigRead8/16/32` → spoof `1681/164d`→`73FF`, rev `02/0b/c8`→`c7` | `Hooks/Kexts/IOPCIFamily/PciConfigHooks.cpp` | S (by ID) | Side effect: any code that reads config space through this path sees the iGPU as `0x73FF`. NootRX selects "first `0x73xx` device in Lilu's `videoExternal` list" by reading config space, so it could grab the iGPU. That depends on enumeration order and on whether Lilu's read goes through the hooked path. Must be verified. |
+| `IOPCIDevice::getResources` → VBIOS/VFCT prep | same | S | Checks `device == rembrandtDevice`. |
+| PCI publish notifier, accelerator-matched notifier (`model`, `ATY,*`) | `Hooks/Kernel/GpuInterruptStartup.cpp` | S | Checks provider. |
+| `IOCatalogue::addDrivers` (adds `0x16811002 0x164d1002` to Navi23 personalities) | `Hooks/Kernel/DriverMatchingHooks.cpp` | G-ok, **N** | NootRX routes the same function with `routeMultipleLong`, and so does this hook. Chaining two long routes on one function needs a boot-log check. |
+| `OSKext::start` (kext scan) | `Hooks/Kernel/KextLoadHooks.cpp` | G-ok | |
+| `IOPMrootDomain::updatePreventSystemSleepList` (drops `IONDRVFramebuffer`) | `Hooks/Kernel/SystemPowerHooks.cpp` | G-ok | |
+| `cs_validate_page/range` → patches `AMDRadeonX6000MTLDriver` code (and the dyld shared cache at fixed offset `0x1125cedc`) | `Hooks/Bundles/AMDRadeonX6000MTLDriver/MetalSwizzleHooks.cpp` | **G-bad**, **N** | Both GPUs use the same userland Metal driver, so the dGPU's address-swizzle math would change too. The shared-cache offset is build-specific (fails closed via pattern check). NootRX also long-routes `cs_validate_page`. |
+| AppleUSBXHCI interrupter-target byte patch | `Hooks/Kexts/IOUSBHostFamily/AppleUSBXHCI/XhciInterruptHooks.cpp` | G (not GPU) | 680M takes the generic pattern path, which patches every xHCI controller. The 660M path only accepts the 25G229/25G332 UUIDs, not 25G342. |
+| USB4 NHI power | `Hardware/USB4/*` | n/a | Independent of GPU mode. |
+| `AppleIntelPanel::setDisplay` brightness curve | `Hooks/Kexts/AppleBacklight/AppleBacklightPanelHooks.cpp` | G-ok | |
+
+### AMDRadeonX6000HWLibs (isolated only if the iGPU alone uses this plugin)
+
+| Hook | Class inside the library |
+|---|---|
+| `_gc_10_3_4_{me,pfp,ce,mec,mec_jt,rlc,srlist*,rlc_lx6_*}` descriptors overwritten with Yellow Carp firmware | **G-bad** (every Navi 23 user of the library loads YC microcode) |
+| `_psp_tmr_init` (TOC swapped to YC), `_psp_np_fw_load_capability_check` (types 30–32 forced off), `_psp_power_down_event` (teardown + engine halt/reset) | **G-bad** |
+| `_psp_ring_create` (writes PSP mailbox via `mmio*`) | **G-bad** |
+| `_psp_asic_type_init` (MP0 13.x → 11.0.11) | effectively S (only rewrites MP0 13) |
+| `_gc_get_hw_version` (10.3.3 → 10.3.4) | effectively S |
+| `_execute_register_golden_settings`, `_gc_10_3_initialize_registers` → `applyGcGolden()` via `mmio*` | **G-bad** |
+| `_smu_sw_init/_smu_hw_init/_smu_hw_exit/_smu_sw_exit` replaced by stubs that talk SMU13 via `mmio*` | **G-bad** (no SMU init for any other device) |
+| `_pcie_ip_sw_init`→0, `_PEM_ExcuteEventChain` (skips `EnableDynamicStateManagement`), `_Phw_CommonDynamicState_ApplyClocksAdjustRules`→1 | **G-bad** (kills DPM for others) |
+| `_ttlSetDeviceCapabilityEntry` (internal rev forced 0), `_vm_10_1_get_uma_physical_fb_offset` (marks VM as UMA) | **G-bad** |
+| `_vbs_hw_init`, `_psp_power_up_event` (VBIOS re-POST on wake) | G (single global `vbios` pointer) |
+
+### AMDRadeonX6000Framebuffer (one image shared by both GPUs)
+
+| Hook | Class |
+|---|---|
+| Byte patches: HDMI 340 MHz, pipe count 4 (`patchFramebufferCapabilities`) | G (probably harmless on Navi 23, unverified) |
+| IH write-pointer NOP + `clflush` (`InterruptRingHooks.cpp`) | G-ok-ish |
+| `AmdAsicInfoNavi2::populateDeviceInfo` → device `0x73FF`, rev 0 | **G-bad**, **N** (NootRX returns a constant enumerated revision for every Navi 2x AsicInfo) |
+| `AmdAsicInfoNavi2::populateXGmiConfig` → FB base/top/offset from `mmio*` | **G-bad** (wrong memory layout on dGPU) |
+| `AmdDalHelper::dalAtomRead/WriteRegister32`, `dalAtomExecCmdTable` (DCN 3.0.x → 3.1 remap, PHY writes dropped, cmd table 77 skipped) | **G-bad** |
+| `AmdRegisterAccess::hwReadReg32/readValidateReg32/writeReg32` | **G-bad** |
+| `AmdRadeonFramebuffer::get/setAttributeForConnection` (brightness) — "panel" = first FB at location `0` | **G-bad** (dGPU also has FB@0) |
+| `AmdRadeonFramebuffer::connectFlags` (hide non-native aspect modes on FB@0) | G |
+| `AmdFbPresenter::*` (tracking + auto `enableTransactions`) | G |
+| DisplayStream hook at hardcoded `0xc14fb83 - 0xbfe6000` | G, build-specific (fails closed) |
+| `AmdRadeonController::establishBootDisplay` + replay thread; writes `1` to `AGDC base + 0x6914` | G; offset = `AppleGraphicsDeviceControl::sWindowServerReady` in the 25G342 on-disk binary, but it's raw base+offset, not a symbol lookup |
+| `openBootFramebuffer`, `removeVideoCapabilities` (first Navi23 accelerator; strips `IOGVA*` for 3 min) | **G-bad** (could strip the dGPU's video decode caps) |
+| `messageAccelerator` wait, `createControllerCoreServices` logging | G-ok |
+
+### AMDRadeonX6000 accelerator (one image shared by both GPUs)
+
+| Hook | Class |
+|---|---|
+| `updateHWInfoClocks` (fill defaults if 0) | G-ok |
+| `shouldAllocScanoutDcc` → 0 | G (dGPU loses DCC scanout; perf) |
+| `submitKIQFrame` skipped while global `gKiqSleepSkip` | **G-bad** |
+| `AMDGFX10KIQHWChannel::startKIQ` fully replaced (queue reset + GART restore via `mmio*`) | **G-bad** |
+| `AMDHWMemory::adjustVRAMAddress` replaced (UMA translation) | **G-bad** (risky) |
+| `powerUpHWEngines`, `startHWEngines` replaced (tolerate engine 1 failure) | **G-bad** |
+| `AMDRTHardware::getHWChannel` forces engine 1 | **G-bad** (dGPU's second SDMA unused) |
+| `AMDGFX10SDMAEngine::reset`, `resetHardware` + `syncSdmaAddrConfig` via `mmio*` | **G-bad** |
+
+### Device-selection helpers (root problem for anything `mmio*`/VRAM)
+
+`Hardware/Rembrandt/GpuMmio.cpp::mapRegisterAperture` and `Memory/VramAccess.cpp::findVramAperture` walk all
+`IOPCIDevice`s, take the **first** with vendor `0x1002` and display class, and then `break` whether or not it had the
+expected BAR. With both GPUs present, all `mmioRead/mmioWrite`, GART save/restore, DMUB inbox, SMU mailbox,
+golden-register guard, DMUB watcher, panel-link watcher, backlight PWM and DP AUX code may hit the **dGPU's**
+registers and VRAM. If the dGPU is found first, nothing maps at all (all reads return `0xffffffff`).
+The hook already captures the right device in `GpuInterruptStartup.cpp` (`rembrandtDevice`). These helpers should
+use it.
+
+## 4. Bugs worth fixing regardless of hybrid
+
+1. `GpuMmio.cpp` / `VramAccess.cpp` device selection (above). Bind to `rembrandtDevice`.
+2. `DisplayRecoveryHooks.cpp`: replace `agdcAddress + 0x6914` with
+   `solveSymbol(..., "__ZN26AppleGraphicsDeviceControl18sWindowServerReadyE")`, which is exported in 25G342. Skip the write if it isn't found.
+3. `src/KmodInfo.c` declares version `"0.1.1"`; `Info.plist`/`Makefile` say `0.1.2`.
+4. `KernelLog::startNvramLogging`: every persisted log line schedules an NVRAM write and a forced sync, up to once per
+   second, for the life of the system. That is SPI-flash wear. Rate-limit it or stop after boot settles.
+5. `KextLoadHooks.cpp` registers `AMDRadeonX6000HWServices` (index 3) but never installs anything for it.
+6. Build-specific constants (DisplayStream address, Metal shared-cache offset, XHCI 660M UUIDs) need revalidating on
+   25G342. All except the AGDC write fail closed.
+
+## 5. Roadmap
+
+### Stage 0 — prep (Ultimate mode, nothing changes)
+- Back up the working EFI. Add a second OpenCore config or USB stick for experiments.
+- Dump ACPI in **Ultimate** and in **Standard** mode (OpenCore `Misc → Debug → SysReport`, or `acpidump` from Linux).
+  Check which VBIOS images `VFCT` carries in each mode and whether the dGPU has an `ATRM` method.
+- `./prepare.sh && ./build-macos.sh` (the kext has never been built on this machine).
+
+### Stage 1 — iGPU only (ASUS **Eco** mode: dGPU powered off)
+This is the only configuration the current code can work in unmodified.
+- Remove `disable-gpu` from `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)`.
+- **Disable NootRX.** It panics with "Failed to find a compatible GPU" if it sees no `0x73xx` device. Worse, with this hook's
+  config-space spoof it could take the iGPU as its Navi 23. Also disable the dGPU's DeviceProperties entry.
+- Add `AMDRadeonRembrandtHook.kext` after Lilu, boot `-v`. The first boot consumes the one-time NVRAM test flag.
+- Verify: `ioreg -r -c AMDRadeonX6000_AMDRadeonHWServicesNavi -l | grep LoadPlugIn` shows **`Load6000`**. If it shows
+  `Load6810`, none of the HWLibs hooks applied. Also check the `IOPCI`, `VBIOS`, `Firmware`, `PSP TMR`, `SMU`, `DAL`
+  log lines in `/private/var/log/AMDRadeonRembrandtHook-kernel.log`.
+- Record the enumerated revision and `LoadPlugIn` the iGPU naturally gets. Stage 3 needs them.
+
+### Stage 2 — hybrid topology, dGPU parked (ASUS **Standard** mode)
+- iGPU drives the panel. dGPU present on PCI but `disable-gpu` on its path. NootRX still off.
+- Confirms the iGPU works when the dGPU exists (enumeration order, VFCT contents, ACPI `_PTS/_WAK` patches for DGPU).
+- Stock macOS won't power the parked dGPU down by itself, but the firmware provides two full power-cut paths a kext
+  can drive (section 7). "Parked" still leaves the dGPU's HDMI-audio function (`3:0:1`, `AppleGFXHDAEGController`) and the
+  two internal switch bridges (`SWUS`/`SWDS`) attached in macOS. Detach them before cutting power, because power is cut at
+  the `GPP0` root port and that whole subtree disappears.
+
+### Stage 3 — make the hook device-scoped (code)
+1. Bind all `mmio*`/VRAM helpers to `rembrandtDevice`.
+2. HWLibs isolation: register `AMDRadeonX6000HWServices` and route `HWServicesNavi::getMatchProperty`. Return `"Load6000"`
+   when `this`'s provider is the Rembrandt device, otherwise call through (to NootRX's wrapper). The Rembrandt wrapper
+   must be the outermost route, so load order matters. Then all HWLibs patches stay inside X6000HWLibs, and the dGPU
+   keeps X6810HWLibs untouched.
+3. Framebuffer + accelerator: gate every wrapper on the owning device (`this` → controller/accelerator → provider
+   `IOPCIDevice`). Call straight through for anything else. Hooks that NootRX also overrides globally
+   (`getEnumeratedRevisionNumber`) need a Rembrandt wrapper on top that answers only for the iGPU.
+4. "Panel" detection: FB@0 **and** provider == Rembrandt.
+5. Global flags (`gKiqSleepSkip`, `savedController`, `activePsp`, `vbios`) become per-device or Rembrandt-only.
+6. Metal swizzle: a userland patch to a shared driver can't be per-device. Find what value it zeroes (likely a
+   pipe/bank XOR derived from the address config; this is a hypothesis) and supply the Rembrandt-correct value from
+   the kernel side instead.
+7. Make sure NootRX can't latch onto the iGPU. Keep the spoof out of the path NootRX reads, or ensure the dGPU wins enumeration.
+
+### Stage 4 — both GPUs live
+- iGPU: internal panel. dGPU: whatever outputs are wired to it (verify the HDMI / Type-C wiring on GA402R), plus Metal
+  for apps that let you choose a GPU. There is no automatic PRIME/Optimus-style offload on macOS. With MacPro7,1, GPUs
+  are peers.
+- Idle power-off while the dGPU's driver is loaded needs a policy layer. One way is to quiesce Apple's driver, then BACO
+  (`AMDRadeonX6810HWLibs` ships `PEM_*BACO*` action chains, `EnterBACOTable`, 176 `_smu_11*` symbols) or the `_PR3`
+  cut. Without that, the dGPU stays powered while its driver is attached.
+
+## 6. Hardware/firmware notes
+- ASUS modes: Ultimate (MUX → dGPU), Standard (panel on iGPU, dGPU on), Eco (dGPU off, gone from PCI), Optimized (auto).
+- **Correction:** only the MUX needs a reboot. Eco ↔ Standard is a runtime firmware call (WMI `DEVS 0x00090020`, section 7),
+  which any kext can make through `\_SB.ATKD.WMNB` (AsusSMC already talks to ATKD). The MUX (`DEVS 0x00090016`) goes
+  through an SMI and applies at the next boot (asus-wmi ABI doc: "On switch a reboot is required").
+- **Your OpenCore "DGPU _PTS → ZPTS / _WAK → ZWAK" patches rename the root `\_PTS` and `\_WAK`**, not a dGPU method. The
+  find bytes `_PTS\x01`/`_WAK\x01` match the root methods in BIOS 312. The 319 dump, taken under OpenCore, shows root `ZPTS`/`ZWAK`.
+  Nothing in `EFI/OC/ACPI` re-adds them. So every sleep and wake skips `EC0S/EC0W`, `TPTS`, `SPTS/SWAK`, `MPTS/MWAK`,
+  `NPTS/NWAK`. The `SSDT-PTSWAK.dsl` in `~/Downloads/SSDTTime/Scripts` is labelled for a Flow X13 GV301 and isn't in the EFI.
+
+## 7. dGPU power-off: what the firmware provides (verified from your BIOS 319 tables)
+
+Source: `~/Downloads/SSDTTime/Results/OEM319/` (verified to be this machine: the live ACPI plane has
+`GPP0/SWUS/SWDS/VGA/EDP1`, and `EDP1` only exists via SSDT6). Disassembled with a small AML decoder (no macOS `iasl` on this machine).
+The relevant methods are identical in the 312 and 319 DSDTs.
+
+### 7a. `_PR3` D3cold on the root port (SSDT6) — what Linux uses
+```
+Scope(\_SB.PCI0.GPP0) {
+    PowerResource(M237, 0, 0) {             // the real one; SWUS/SWDS have dummy M237s that only flip M239
+        _STA: Return(M239)
+        _ON:  if ((UMAF & 1) == 0) { EC0.WEBC(7,0,0); if (M239 == 0) M241(1); M239 = 1 }   // no-op in Eco
+        _OFF: if (GPCE == 2) Return;  if (M239 == 1) M241(0);  EC0.WEBC(8,0,0);  M239 = 0
+    }
+    _PR0/_PR2/_PR3 = {M237}, _S0W = 4
+    _DSD: HotPlugSupportInD3 = 1, FundamentalDeviceResetTriggeredOnD3ToD0 = 1
+}
+```
+`M241` (SSDT7) is AMD's GPP power-sequencing routine: link disable via the root port's Link Control (`0x68` bit 4),
+`ALIB` calls, and link-training waits.
+
+Linux (amdgpu_device.c, read from source): it skips the dGPU-internal ATI switch (`SWDS`→`SWUS`), then sets
+`has_pr3 = pci_pr3_present(link_partner)` on the root port, i.e. `GPP0`. `amdgpu_device_detect_runtime_pm_mode()` picks
+PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last resort. On this machine Linux would use
+**BOCO**: a full power cut through `GPP0.M237`, not BACO. ATPX exists too (SSDT5).
+
+### 7b. ASUS eject/insert (DSDT `WMNB` + SSDT6 `_EJ0`) — Eco mode at runtime
+- **Off:** `WMNB DEVS 0x00090020, 1` → `SUMA(1)`: `WOSR=1, GPCE=1`, `Notify(GPP0.SWUS.SWDS.VGA, 3)` (Eject Request).
+  `WAT1` then polls `WOSR` for ≤20 s (200 × 100 ms). The OS must remove the device and evaluate `VGA._EJ0(1)`, which
+  (when `GPCE==1`) does `M241(0)`, `GPP0.M237.M239=0`, `WOSR=0`, and sets bit 0 of `M249/M250` register `0x13B31004`.
+  On success `UMAF |= 1`. UMAF lives in CMOS (I/O `0x72/0x73`, index `0x7D+`), so it **persists across reboot**: this is Eco mode.
+  On timeout it notifies ATK `0xBC` and the call returns 0 (failure). WMNB then `Sleep(7000)`.
+- **On:** `DEVS 0x00090020, 0` → `FGON` (GPIO `0x07`/`0x0C` power-rail sequence, wait for GPIO `0x9A`) → `SHGM(1)`: clear bit 0
+  of `0x13B31004`, `UMAF &= 2`, `GPCE=2`, `Notify(VGA, 1)` (Device Check). `WAT2` waits ≤20 s for bus-1 config space
+  to read non-`FFFFFFFF`, then `RBRS` restores bridge config. While `GPCE==2`, `M237._OFF` refuses.
+- **Linux handler** (acpiphp_glue.c, read from source): `ACPI_NOTIFY_EJECT_REQUEST` → `acpiphp_disable_and_eject_slot` →
+  `disable_slot` (`pci_stop_and_remove_bus_device` on every function of the slot) → `acpi_evaluate_ej0`.
+  `ACPI_NOTIFY_DEVICE_CHECK` → `acpiphp_rescan_slot`, and if anything changed, `acpiphp_check_bridge(parent)`.
+  `asus-wmi` `dgpu_disable_store` only issues the `DEVS` call, and refuses while the MUX reads dGPU mode.
+  `supergfxctl` unbinds and removes the PCI device before writing `dgpu_disable=1`, and rescans after writing `0`.
+
+### 7c. What macOS offers (verified on 26.7.3)
+- ACPI notifications reach the ACPI node as `kIOACPIMessageDeviceNotification` (`IOACPITypes.h`). A kext can register
+  interest on `IOACPIPlane:/_SB/PCI0@0/GPP0@10001/SWUS@0/SWDS@0/VGA@0` and evaluate `_EJ0` / `GPP0.M237._OFF` / `ATKD.WMNB` with
+  `IOACPIPlatformDevice::evaluateObject`.
+- `IOPCIDevice::kernelRequestProbe(kIOPCIProbeOptionEject = 0x00100000 | kIOPCIProbeOptionNeedsScan = 0x00200000)` and
+  `IOPCIBridge::kernelRequestProbe` are in the SDK headers. IOPCIFamily knows `IOPCIEjectable` / `IOPCIHotPlug` /
+  `PCIHotplugCapable`. GFX0 carries none of them today. Whether macOS cleanly tears the stack down and re-enumerates after
+  power returns is **not verified**.
+- Power is cut at `GPP0`, so the whole subtree (`SWUS`, `SWDS`, VGA, HDAU) goes away, not just the VGA function.
+  Detaching only VGA would leave the bridges and the HDMI-audio driver reading `FFFFFFFF`. That is an inference; test it.
+
+### 7d. Choosing a path for Stage 2 (dGPU parked, no graphics driver)
+| | `_PR3` (`GPP0.M237._OFF/_ON`) | ASUS eject (`DEVS 0x00090020`) |
+|---|---|---|
+| Persistence | none (back on at reboot) | **persists in CMOS** (Eco); Windows/Armoury Crate will see Eco |
+| Latency | link-down sequence only | ≤20 s eject wait + 7 s AML sleep (needs its own thread) |
+| OS duties | detach subtree, then `_OFF`; `_ON`, then rescan `GPP0` | detach subtree, evaluate `VGA._EJ0` within 20 s; after `DEVS 0` wait for Device Check, then rescan |
+| Same as | Linux BOCO / Windows runtime D3cold | Linux `dgpu_disable` / Armoury Crate Eco |
+- NootRX source headers carry a license term forbidding use with AI. Nothing from NootRX's code is reused here; only its
+  observable behaviour is described.
