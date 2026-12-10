@@ -219,7 +219,8 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
   `WAT1` then polls `WOSR` for ≤20 s (200 × 100 ms). The OS must remove the device and evaluate `VGA._EJ0(1)`, which
   (when `GPCE==1`) does `M241(0)`, `GPP0.M237.M239=0`, `WOSR=0`, and sets bit 0 of `M249/M250` register `0x13B31004`.
   On success `UMAF |= 1`. UMAF lives in CMOS (I/O `0x72/0x73`, index `0x7D+`), so it **persists across reboot**: this is Eco mode.
-  On timeout it notifies ATK `0xBC` and the call returns 0 (failure). WMNB then `Sleep(7000)`.
+  On timeout it notifies ATK `0xBC` and the call returns 0 (failure) at once. On success WMNB then runs `Sleep(7000)`,
+  which ACPICA caps at 2 s.
 - **On:** `DEVS 0x00090020, 0` → `FGON` (GPIO `0x07`/`0x0C` power-rail sequence, wait for GPIO `0x9A`) → `SHGM(1)`: clear bit 0
   of `0x13B31004`, `UMAF &= 2`, `GPCE=2`, `Notify(VGA, 1)` (Device Check). `WAT2` waits ≤20 s for bus-1 config space
   to read non-`FFFFFFFF`, then `RBRS` restores bridge config. While `GPCE==2`, `M237._OFF` refuses.
@@ -244,7 +245,7 @@ PX (ATPX, only if not "hybrid") → **BOCO** (`has_pr3`) → BACO as a last reso
 | | `_PR3` (`GPP0.M237._OFF/_ON`) | ASUS eject (`DEVS 0x00090020`) |
 |---|---|---|
 | Persistence | none (back on at reboot) | **persists in CMOS** (Eco); Windows/Armoury Crate will see Eco |
-| Latency | link-down sequence only | ≤20 s eject wait + 7 s AML sleep (needs its own thread) |
+| Latency | link-down sequence only | eject wait ends ~100 ms after `_EJ0` (≤20 s if it never runs), then a 2 s AML sleep (needs its own thread) |
 | OS duties | detach subtree, then `_OFF`; `_ON`, then rescan `GPP0` | detach subtree, evaluate `VGA._EJ0` within 20 s; after `DEVS 0` wait for Device Check, then rescan |
 | Same as | Linux BOCO / Windows runtime D3cold | Linux `dgpu_disable` / Armoury Crate Eco |
 
@@ -269,7 +270,10 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
   calls `AcpiEvaluateObject` without any Apple-level lock.
 - Apple's ACPICA releases the interpreter during AML `Sleep()`: `AcpiExSystemDoSleep` → `AcpiExExitInterpreter` → `IOSleep` → `AcpiExEnterInterpreter`.
   So while `WMNB → SUMA → WAT1` sleeps in 100 ms steps, another thread can evaluate `VGA._EJ0`.
-- `WMNB` is `Serialized`. Any other `WMNB` call blocks until the whole switch finishes: up to ~27 s off, ~47 s on.
+- The same function clamps every AML `Sleep()` to 2 s (`min(ms, 0x7D0)`, upstream ACPICA's `ACPI_MAX_SLEEP`), so the
+  firmware's `Sleep(7000)` after a successful switch lasts 2 s.
+- `WMNB` is `Serialized`. Any other `WMNB` call blocks until the whole switch finishes: typically 2–4 s; worst case
+  ~20 s off (no `_EJ0`) and ~42 s on (link and `RBRS` timeouts).
   That includes AsusSMC's keyboard-backlight/DSTS calls and a DSTS from your own notify handler.
   **Never call `WMNB` on the notify path**: it would block until SUMA times out. Run `DEVS` on its own thread.
 
@@ -283,12 +287,14 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
 - **DSTS 0x00090020:** `0x00010001` = dGPU disabled (Eco), `0x00010000` = enabled.
 - **DSTS 0x00090016 (MUX):** returns `0x00010000 | AEDS` after an SMI. Bit 0 = 1 means hybrid, 0 means dGPU/Ultimate. asus-wmi reads it
   the same way: presence `0x10000`, status `0x1`, unknown `0x2`.
-- **DEVS 0x00090020 = 1:** returns 1 on success (after `Sleep(7000)`), 0 if nobody evaluated `_EJ0` within 20 s.
+- **DEVS 0x00090020 = 1:** returns 1 on success (after `Sleep(7000)`, capped at 2 s), 0 if nobody evaluated `_EJ0` within 20 s.
 - **DEVS 0x00090020 = 0:** returns 1 on success, 2 if the GPU didn't come back within 20 s.
 - **The firmware does not check the MUX** before 0x00090020 (asus-wmi checks it in the driver). In Ultimate the dGPU
   drives the panel, so refuse unless DSTS 0x00090016 bit 0 == 1.
 - The handler also flips an EC mode byte `CFML` (refreshed by EC query `_QD9`) between 2 and 8 with EC command 0x11.
-  That's internal to the firmware.
+  On the off path that write comes *before* `SUMA` and isn't undone if the eject times out. On the on path it comes after `FGON`.
+- The firmware also lets the MUX be switched to Ultimate (`DEVS 0x00090016 = 0`) while Eco is set. asus-wmi refuses that
+  combination, and any macOS tool that exposes the MUX should too.
 
 **Off sequence** (Linux acpiphp order, adapted):
 1. Refuse in Ultimate (MUX bit 0 == 0) and while a graphics driver is attached to the dGPU.
@@ -302,10 +308,12 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
    - `M241(0)`: link disable and power-down at `GPP0`;
    - `GPP0.M237.M239 = 0` and `WOSR = 0`;
    - sets bit 0 of SMN `0x13B31004` (AMD CPM `CpmWriteSmnRegister`).
-5. DEVS returns 1 about 7 s later. `UMAF` bit 0 is now set in CMOS.
+5. DEVS returns 1 about 2 s later: `WAT1` exits ~100 ms after `_EJ0`, and the `Sleep(7000)` is capped at 2 s.
+   `UMAF` bit 0 is now set in CMOS.
+6. If DEVS returns 0 (no `_EJ0` in time), power was never cut. Rescan `GPP0` to bring back the devices detached in step 2.
 
 **On sequence.**
-1. DEVS 0x00090020 = 0 runs this chain, then `Sleep(7000)` → returns 1:
+1. DEVS 0x00090020 = 0 runs this chain, then `Sleep(7000)` (2 s after ACPICA's cap) → returns 1:
    - `FGON`: GPIO sequence on pins 0x07/0x0C, waits for 0x9A;
    - `SHGM(1)`: clears the SMN bit, `UMAF &= 2`, `GPCE = 2`, `Notify(VGA, 1)`;
    - `WAT2`: clears `GPP0`'s Link Disable and polls bus 1 for ≤20 s;
@@ -334,6 +342,9 @@ Apple's open-source IOPCIFamily; Linux `asus-wmi.c`/`asus-wmi.h`; ACPICA `dsopco
 - `UMAF` lives in battery-backed CMOS (I/O 0x72/0x73, byte 0x7F bits 2–3), so the firmware's Eco flag survives reboot.
 - `VGA._STA` returns 0 while `GPP0`'s Link Disable is set, and `M237._ON` does nothing while `UMAF` bit 0 is set.
 - **NootRX panics at boot if it finds no 0x73xx GPU** (its source). Before rebooting in Eco, disable NootRX or re-enable the dGPU.
+- If "off" must not survive a reboot, re-enable the dGPU in the kext's restart/shutdown handler, not at boot.
+  NootRX looks for the GPU when Lilu starts, before any boot-time code could run `DEVS = 0`, and PCI enumeration has
+  already happened by then. A panic or forced power-off skips that handler, so Eco can still persist.
 
 **Sleep and wake.**
 - AppleACPIPlatform has its own reference-counted ACPI power-resource engine: `AppleACPIPowerResource`, plus
