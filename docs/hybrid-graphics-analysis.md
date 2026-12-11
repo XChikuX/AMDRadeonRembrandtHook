@@ -145,6 +145,20 @@ Status after checking 25G342: item 1 blocks a Standard-mode first boot; the othe
      build's AppleUSBXHCI (UUID `1ADBC3DE…`) is identical to 25G332 and matches the verified 660M site list in full;
      that list is the fix if USB misbehaves on the 680M.
 7. `README` documented `rmb-vram-size-mb`/`rmb-memory-width` overrides that the code stopped reading in `6ac3bd8`. Fixed in the README.
+8. **No real GPU sensors for the 680M** (static analysis, not run on hardware).
+   - Apple's accelerator fills its `PerformanceStatistics` in `AMDRadeonX6000_AMDHardware::samplePMStatistics()`. That
+     covers "Temperature(C)", "Core Clock(MHz)", "Memory Clock(MHz)", "GPU Activity(%)", "Total Power(W)" and the fan values.
+     It measures nothing itself: it zeroes a 0x804-byte reply and sends one request (command 0xA6) through vtable slot
+     0x238 of the object at `this+0x18`, then publishes the reply's fields only if that call succeeds.
+   - `SmuHooks.cpp` replaces `_smu_sw_init/_smu_hw_init/_smu_hw_exit/_smu_sw_exit` without calling the originals and fills
+     the 21-entry SMU operation table with stubs that return 0. The PowerPlay hooks also skip dynamic state management.
+     The kext's only SMU messages are 0x02, 0x1a and 0x11, and nothing in it reads a temperature.
+   - So nothing can supply a real reading: expect 0 or missing values. Not traced end to end: which SMU operation the 0xA6
+     request reaches through HWServices and PowerPlay.
+   - A real temperature needs an operation that reads the Rembrandt SMU 13 metrics table (it has a GFX temperature) and
+     answers that query. AMD Power Gadget draws a temperature line only for a GPU whose accelerator reports a value above 0.
+   - The dGPU isn't affected: it loads `Load6810` (X6810HWLibs), and these routes exist only in X6000HWLibs (section 2;
+     Stage 3 item 2 keeps it that way).
 
 ## 5. Roadmap
 
@@ -182,7 +196,8 @@ The current code works only when the iGPU is the sole AMD display device macOS c
     none of the HWLibs hooks applied);
   - the `IOPCI`, `VBIOS`, `Firmware`, `PSP TMR`, `SMU`, `DAL` lines in `/private/var/log/AMDRadeonRembrandtHook-kernel.log`;
   - especially `Memory parameters unavailable`: the UMA-size register is the one VBIOS input that couldn't be checked
-    with the iGPU hidden, and no property overrides it.
+    with the iGPU hidden, and no property overrides it;
+  - expected, not a failure: the 680M reports no real temperature, clocks or power (section 4 item 8).
 - Record the enumerated revision and `LoadPlugIn` the iGPU naturally gets. Stage 3 needs them.
 - Already verified for this boot:
   - the 680M VBIOS passes every `Vbios.cpp` check (ROM, PCIR, ATOM, master table, checksum);
